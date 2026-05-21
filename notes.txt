@@ -1,0 +1,274 @@
+Go Refactoring — Key Points
+
+CRITICAL
+--------
+defer: must go immediately after resource is acquired, not after first use
+  bad:  body, err := io.ReadAll(resp.Body); defer resp.Body.Close()
+  good: defer resp.Body.Close(); body, err := io.ReadAll(resp.Body)
+  same rule for f.Close() — right after os.Create(), not after f.Write()
+
+returning nil error on bad status: err is nil after a successful Do(), so
+  "return err" on bad status code silently signals success to the caller
+  use fmt.Errorf("unexpected status: %d", resp.StatusCode)
+
+IMPORTANT
+---------
+context: pass parent ctx down, derive child with timeout — don't use context.Background() deep in the stack
+  bad:  ctx, cancel := context.WithTimeout(context.Background(), 10s)
+  good: ctx, cancel := context.WithTimeout(parentCtx, 10s)
+  why: parent cancellation (e.g. SIGINT) propagates to all in-flight requests
+
+WaitGroup: wg.Add() before spawning goroutines, wg.Done() via defer inside goroutine
+  standard pattern:
+    wg.Add(len(urls))
+    go func() { defer wg.Done(); ... }()
+    wg.Wait()
+
+DATABASE/SQL
+------------
+rows lifecycle: always defer rows.Close() immediately after a successful Query
+  defer rows.Close()
+
+rows.Scan: always pass pointers to fields, not values
+  bad:  rows.Scan(u.ID, u.Email)
+  good: rows.Scan(&u.ID, &u.Email)
+
+rows.Err(): check after the loop — rows.Next() returns false for two reasons:
+  1. no more rows (normal)
+  2. error mid-iteration (network drop, context cancelled, etc.)
+  without rows.Err() you can't tell which — you'd return partial data as if complete
+  pattern:
+    for rows.Next() { ... }
+    if err := rows.Err(); err != nil { return nil, err }
+    return users, nil
+
+DATABASE/SQL INIT
+-----------------
+sql.Open() does not connect — it only validates arguments. To verify the connection
+at startup, call PingContext immediately after:
+  db, err := sql.Open(driver, ds)
+  if err != nil { return nil, err }
+  if err := db.PingContext(ctx); err != nil { return nil, err }
+
+connection pool: configure after sql.Open, defaults are unbounded and will exhaust DB under load
+  db.SetMaxOpenConns(25)
+  db.SetMaxIdleConns(25)
+  db.SetConnMaxLifetime(5 * time.Minute)
+
+transactions: use db.BeginTx when writing to multiple tables atomically
+  tx, err := db.BeginTx(ctx, nil)
+  // ... exec statements ...
+  tx.Commit() / tx.Rollback()
+
+placeholders: ? is MySQL-style, $1 $2 is PostgreSQL — use sqlx or pgx for portability
+
+DESIGN
+------
+inject dependencies: *http.Client, cache, context — no globals, no context.Background() at leaf level
+wrap in struct: Fetcher{ client *http.Client, cache sync.Map } makes it testable
+log once: return errors with context (fmt.Errorf("fetch %s: %w", url, err)), log at top level only
+inject logger into struct — don't use global log package (untestable)
+
+CHANNELS & GOROUTINES
+---------------------
+⚠ CRITICAL: a send blocks until someone receives
+  if nothing is receiving concurrently → deadlock
+  rule: ALWAYS send in a goroutine (or use a buffered channel with room)
+  bad:  ch := make(chan int); ch <- 42; v := <-ch   // deadlock — same goroutine
+  good: ch := make(chan int); go func() { ch <- 42 }(); v := <-ch
+
+⚠ CRITICAL: send and receive must happen in DIFFERENT goroutines
+  if both are in the same goroutine → one blocks waiting for the other → deadlock
+  the go keyword is what makes them concurrent
+
+return inside a goroutine exits the goroutine, NOT the enclosing function
+  defer fires when the goroutine exits — use defer close(ch) to signal downstream
+  case <-ctx.Done(): return   // exits goroutine, defer close(ch) fires automatically
+  no return value needed — goroutines don't return values, they communicate via channels
+
+unbuffered channel: synchronization — sender blocks until receiver is ready (rendezvous)
+  use when the sync itself is the point (done signals, one-at-a-time handoff)
+
+buffered channel: decoupled — sender proceeds without waiting
+  use to absorb bursts or avoid goroutine leaks
+  with buffer 1: sender always completes even if caller never reads (no leak)
+
+goroutine leak: goroutine started but never exits — blocks forever on a send/receive
+  with no reader left, silent — no panic, just memory growing (visible via runtime.NumGoroutine())
+  bad:  ch := make(chan Result)      // unbuffered — goroutine leaks on timeout
+  good: ch := make(chan Result, 1)   // buffered — goroutine sends and exits
+
+when returning a channel from a function: use buffer 1
+  you don't control how the caller uses it — they may timeout and never read
+  go func() { ch <- result }() inside the function, return <-chan T to caller
+
+⚠ CRITICAL: range on a channel
+  range blocks on each receive, processes the value, blocks again for the next
+  it is NOT "range on a closed channel" — it runs the whole time the channel is open
+  it stops ONLY when the channel is closed AND empty
+  if the channel is never closed → range blocks forever (deadlock)
+  works the same for buffered and unbuffered channels
+  equivalent to:
+    for { v, ok := <-ch; if !ok { break }; use(v) }
+
+⚠ CRITICAL: defer close(ch) must be INSIDE the goroutine, not outside
+  bad:  defer close(ch); go func() { ch <- v }()   // closes immediately, goroutine panics
+  good: go func() { defer close(ch); ch <- v }()   // closes when goroutine exits
+
+⚠ CRITICAL: close is a SIGNAL, not cleanup
+  close(ch) means "no more values will be sent" — it is a message to consumers
+  it is NOT "this channel is no longer used" — that's the GC's job
+  GC reclaims the channel memory when nothing references it — no close needed for that
+  close only when a ranging consumer needs to know "no more values coming"
+
+when NOT to close a channel:
+  if nobody is ranging over it — close is a signal, not cleanup
+  if consumer receives a fixed number of times — it knows when to stop, no signal needed
+  if channel is buffered used as semaphore — never close, just let GC reclaim it
+  close only when a ranging consumer needs to know "no more values coming"
+
+never close(ch) from the sender side if goroutine may still write — causes panic
+  buffered channel + no close is the safe pattern for fire-and-forget goroutines
+
+early exit with buffered channel + fixed-size results slice:
+  if ctx is cancelled before all goroutines finish, unfilled slots remain zero-value
+  e.g. []Result has Result{} for items that didn't complete
+  caller cannot tell completed from uncompleted without extra tracking
+  honest approach: return ([]Result, error) — return ctx.Err() alongside partial results
+
+to cancel in-flight work: pass context into the work function and select on ctx.Done()
+  buffered channel only avoids the leak — it does not stop the work early
+
+WAITGROUP RACE: wg.Wait() before wg.Add()
+------------------------------------------
+if wg.Wait() runs in a separate goroutine before any wg.Add() is called, counter=0 → returns immediately → close(ch) → panic on send
+  bad:
+    go func() { for item := range in { wg.Add(1); go func() { defer wg.Done(); ch <- result }() } }()
+    go func() { wg.Wait(); close(ch) }()  // may run before any wg.Add()
+  good: put wg.Wait() and close INSIDE the outer goroutine, after the loop
+    go func() {
+        for item := range in { wg.Add(1); go func() { defer wg.Done(); ch <- result }() }
+        wg.Wait()   // guaranteed: all wg.Add() already called
+        close(ch)
+    }()
+  rule: wg.Wait() must be called only after all wg.Add() calls are done
+
+SEMAPHORE: limit goroutine creation vs limit execution
+------------------------------------------------------
+standard semaphore: acquire INSIDE the goroutine — all goroutines spawned immediately, only N execute past the gate
+  for _, j := range jobs {
+      go func() {
+          sema <- struct{}{}        // gate: blocks if N already running
+          defer func() { <-sema }()
+          process(j)
+      }()
+  }
+  → all goroutines exist, N are executing, rest are blocked at the gate
+
+spawn-limited semaphore: acquire BEFORE spawning — at most N goroutines alive at any time
+  for _, j := range jobs {
+      sema <- struct{}{}            // blocks before spawning
+      go func() {
+          defer func() { <-sema }()
+          process(j)
+      }()
+  }
+  → at most N goroutines alive, each task still gets its own fresh goroutine
+  → still need wg.Wait() to know when all goroutines finish before close(resultsChan)
+
+SEMAPHORE vs WORKER POOL
+------------------------
+worker pool: fixed N goroutines stay alive, pull jobs from a jobs channel
+  N workers running forever → jobs channel → results channel
+  good for long-running workers, reuses goroutines
+
+semaphore: one goroutine per job, but only N run at a time via a buffered channel
+  sem := make(chan struct{}, maxWorkers)
+  sem <- struct{}{}         // send into buffer = occupy a slot — blocks if buffer full
+  defer func() { <-sem }() // receive from buffer = release slot — unblocks next sender
+  buffer size = max concurrent goroutines — full buffer means no new goroutines spawn
+  good for short-lived tasks, simpler than worker pool
+
+wg.Add(1) before each spawn, NOT wg.Add(maxWorkers) upfront
+  you may spawn fewer than maxWorkers (small input or early ctx cancellation)
+
+context cancellation with semaphore: check ctx.Done() in the launch loop before acquiring token
+  prevents new goroutines from starting — cannot stop already-running ones
+  use wg.Wait() before returning to let in-flight goroutines finish
+
+SINGLEFLIGHT & CACHE
+--------------------
+cache stampede: on cache miss, multiple goroutines with same key all compute simultaneously
+  fix: use golang.org/x/sync/singleflight — only one goroutine executes, others wait and share result
+  v, _, _ := g.Do(key, func() (any, error) { ... })
+
+sync.Map.LoadOrStore pitfall: arguments are evaluated before the call
+  bad:  cache.LoadOrStore(id, compute(task))  // compute runs even on cache hit
+  good: check cache.Load first, then compute, then cache.Store
+
+HTTP MIDDLEWARE
+---------------
+atomic counter: use sync/atomic (atomic.Int32/Int64) for shared counters, not a plain int
+  inject into a struct — don't use a global variable
+
+auth middleware in production: never hardcode the token — inject a validator:
+  JWT: validate signature locally with injected secret key (no DB call)
+    type middleware struct { jwtSecret []byte }
+  opaque token/API key: look up in DB or Redis via injected interface
+    type middleware struct { tokenRepo TokenRepository }
+  external: delegate to identity provider (Auth0, Keycloak, etc.)
+  rule: whatever the strategy, inject it as a dependency so it's testable and swappable
+
+SOLID PRINCIPLES
+----------------
+S - Single responsibility: one reason to change — don't mix concerns (e.g. notifier shouldn't own users)
+O - Open/closed: extend without modifying existing code
+    bad:  add push → modify NotifyUser
+    good: add pushSender{} implementing Sender interface → nothing else changes
+L - Liskov substitution: subtypes must behave like their base type — don't surprise callers
+I - Interface segregation: small focused interfaces — don't force callers to implement methods they don't need
+    bad:  Notifier{ NotifyAll, NotifyUser, Close } — most callers only need one
+    good: separate interfaces per concern
+D - Dependency inversion: depend on interfaces not concretions
+    bad:  notifier{ smtpClient *smtp.Client }  — can't test without real SMTP
+    good: notifier{ senders []Sender }         — inject any implementation
+
+SENDER PATTERN (notification)
+------------------------------
+abstract channels behind a Sender interface — adding new channel = new struct, nothing else changes:
+  type Sender interface {
+      Send(ctx context.Context, user User, message string) error
+  }
+  emailSender, smsSender, pushSender all implement Send()
+  notifier holds []Sender and iterates — open/closed in practice
+
+in production: don't manage raw smtp.Client — use smtp.SendMail or an email service API (SendGrid, SES)
+  both email and SMS become HTTP calls — same Sender pattern applies to both
+
+ERROR HANDLING
+--------------
+sentinel errors: export them so callers can use errors.Is
+  bad:  var errNotFound = errors.New("not found")   // unexported — callers can't check it
+  good: var ErrNotFound = errors.New("not found")
+
+wrapping: always use %w, never %v, when passing an error into fmt.Errorf
+  bad:  fmt.Errorf("product %d: %v", id, err)  // breaks errors.Is / errors.As — chain is lost
+  good: fmt.Errorf("product %d: %w", id, err)
+
+checking error type: use errors.As, not direct type assertion
+  bad:  if _, ok := err.(*ValidationError); ok { ... }  // fails when error is wrapped
+  good: var ve *ValidationError
+        if errors.As(err, &ve) { ... }
+
+checking error value: use errors.Is, not string comparison
+  bad:  err.Error() == "not found"   // fragile — breaks on rewording or wrapping
+  good: errors.Is(err, ErrNotFound)
+
+errors.Unwrap: never call it in business logic — it steps only one level
+  errors.Is and errors.As call Unwrap internally and walk the full chain
+  only implement Unwrap() error on a custom error type to expose its cause
+
+REMINDERS
+---------
+always wrap sql errors with context: fmt.Errorf("get user %d: %w", id, err)
+check sql.ErrNoRows explicitly to distinguish "not found" from real DB errors
